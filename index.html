@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>ARKit Path Logger</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      background: #0e0e14;
+      color: #e0e0f0;
+      font-family: 'Helvetica Neue', Helvetica, sans-serif;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      gap: 20px;
+    }
+
+    h1 {
+      font-size: 1.2rem;
+      font-weight: 500;
+      color: #aaaacc;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+
+    #status {
+      font-size: 0.85rem;
+      color: #666688;
+      text-align: center;
+      min-height: 2.5em;
+      line-height: 1.5;
+    }
+
+    #status.error  { color: #FF6B6B; }
+    #status.active { color: #4ECDC4; }
+
+    .readout {
+      background: #1a1a2e;
+      border: 1px solid #2a2a4a;
+      border-radius: 10px;
+      padding: 16px 24px;
+      width: 100%;
+      max-width: 320px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px 16px;
+    }
+
+    .readout-label {
+      font-size: 0.7rem;
+      color: #666688;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+    }
+
+    .readout-value {
+      font-size: 1.05rem;
+      font-variant-numeric: tabular-nums;
+      text-align: right;
+    }
+
+    .x { color: #FF6B6B; }
+    .y { color: #4ECDC4; }
+    .z { color: #FFE66D; }
+    .samples { color: #aaaacc; }
+
+    .btn {
+      width: 100%;
+      max-width: 320px;
+      padding: 16px;
+      border-radius: 10px;
+      border: none;
+      font-size: 1rem;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      cursor: pointer;
+      transition: opacity 0.15s;
+    }
+    .btn:active { opacity: 0.75; }
+    .btn:disabled { opacity: 0.35; cursor: default; }
+
+    #btn-start  { background: #4ECDC4; color: #0e0e14; }
+    #btn-stop   { background: #FF6B6B; color: #0e0e14; display: none; }
+    #btn-export { background: #2a2a4a; color: #aaaacc;
+                  border: 1px solid #3a3a5a; display: none; }
+
+    /* ── DOM overlay (visible during AR session) ── */
+    #overlay {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-end;
+      padding: 32px 24px;
+      gap: 12px;
+      pointer-events: none;
+    }
+
+    #overlay .readout,
+    #overlay .btn {
+      pointer-events: all;
+    }
+
+    #overlay-readout {
+      background: rgba(14, 14, 20, 0.82);
+      border: 1px solid rgba(78, 205, 196, 0.3);
+      border-radius: 12px;
+      padding: 14px 20px;
+      width: 100%;
+      max-width: 300px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px 14px;
+      backdrop-filter: blur(8px);
+    }
+
+    #overlay-stop {
+      width: 100%;
+      max-width: 300px;
+      padding: 14px;
+      border-radius: 10px;
+      border: none;
+      background: rgba(255, 107, 107, 0.9);
+      color: #0e0e14;
+      font-size: 1rem;
+      font-weight: 700;
+      cursor: pointer;
+      pointer-events: all;
+    }
+  </style>
+</head>
+<body>
+
+  <h1>ARKit Path Logger</h1>
+
+  <div id="status">Checking WebXR support…</div>
+
+  <div class="readout" id="main-readout">
+    <span class="readout-label">X (m)</span>
+    <span class="readout-value x"  id="val-x">—</span>
+    <span class="readout-label">Y (m)</span>
+    <span class="readout-value y"  id="val-y">—</span>
+    <span class="readout-label">Z (m)</span>
+    <span class="readout-value z"  id="val-z">—</span>
+    <span class="readout-label">Samples</span>
+    <span class="readout-value samples" id="val-n">0</span>
+  </div>
+
+  <button class="btn" id="btn-start"  onclick="startAR()">Start Recording</button>
+  <button class="btn" id="btn-stop"   onclick="stopAR()">Stop Recording</button>
+  <button class="btn" id="btn-export" onclick="exportCSV()">Export CSV</button>
+
+  <!-- This div overlays the AR camera view during a session -->
+  <div id="overlay">
+    <div id="overlay-readout" class="readout">
+      <span class="readout-label">X (m)</span>
+      <span class="readout-value x"  id="ov-x">—</span>
+      <span class="readout-label">Y (m)</span>
+      <span class="readout-value y"  id="ov-y">—</span>
+      <span class="readout-label">Z (m)</span>
+      <span class="readout-value z"  id="ov-z">—</span>
+      <span class="readout-label">Samples</span>
+      <span class="readout-value samples" id="ov-n">0</span>
+    </div>
+    <button id="overlay-stop" onclick="stopAR()">■ Stop &amp; Export</button>
+  </div>
+
+  <canvas id="xr-canvas" style="display:none"></canvas>
+
+<script>
+  // ── State ────────────────────────────────────────────────────────────────
+  let xrSession   = null;
+  let xrRefSpace  = null;
+  let animFrameId = null;
+  let t0          = null;          // session start time (seconds)
+  const samples   = [];            // [{t, x, y, z}, …]
+
+  // ── DOM refs ─────────────────────────────────────────────────────────────
+  const statusEl  = document.getElementById('status');
+  const btnStart  = document.getElementById('btn-start');
+  const btnStop   = document.getElementById('btn-stop');
+  const btnExport = document.getElementById('btn-export');
+
+  function setStatus(msg, cls = '') {
+    statusEl.textContent = msg;
+    statusEl.className   = cls;
+  }
+
+  function updateReadout(x, y, z, n) {
+    const fmt = v => v.toFixed(4);
+    // main page readout
+    document.getElementById('val-x').textContent = fmt(x);
+    document.getElementById('val-y').textContent = fmt(y);
+    document.getElementById('val-z').textContent = fmt(z);
+    document.getElementById('val-n').textContent = n;
+    // overlay (visible during AR session)
+    document.getElementById('ov-x').textContent = fmt(x);
+    document.getElementById('ov-y').textContent = fmt(y);
+    document.getElementById('ov-z').textContent = fmt(z);
+    document.getElementById('ov-n').textContent  = n;
+  }
+
+  // ── WebXR support check ───────────────────────────────────────────────────
+  (async () => {
+    if (!navigator.xr) {
+      setStatus('WebXR not available. Open this page in Safari on iOS 16+.', 'error');
+      btnStart.disabled = true;
+      return;
+    }
+    const supported = await navigator.xr.isSessionSupported('immersive-ar');
+    if (!supported) {
+      setStatus('immersive-ar not supported on this device/browser.', 'error');
+      btnStart.disabled = true;
+      return;
+    }
+    setStatus('Ready. Point camera at a textured surface, then tap Start.');
+  })();
+
+  // ── Start AR session ──────────────────────────────────────────────────────
+  async function startAR() {
+    try {
+      setStatus('Requesting AR session…', 'active');
+
+      // Request session; dom-overlay lets our UI show over the camera feed
+      xrSession = await navigator.xr.requestSession('immersive-ar', {
+        requiredFeatures: ['local'],
+        optionalFeatures: ['dom-overlay'],
+        domOverlay: { root: document.getElementById('overlay') }
+      });
+
+      // Minimal WebGL context (WebXR requires a render layer even if unused)
+      const canvas = document.getElementById('xr-canvas');
+      const gl     = canvas.getContext('webgl', { xrCompatible: true });
+      await gl.makeXRCompatible();
+      xrSession.updateRenderState({
+        baseLayer: new XRWebGLLayer(xrSession, gl)
+      });
+
+      xrRefSpace = await xrSession.requestReferenceSpace('local');
+
+      xrSession.addEventListener('end', onSessionEnd);
+
+      t0      = null;
+      samples.length = 0;
+
+      btnStart.style.display  = 'none';
+      btnStop.style.display   = 'block';
+      btnExport.style.display = 'none';
+
+      setStatus('Recording… move slowly for best tracking.', 'active');
+
+      // Start frame loop
+      animFrameId = xrSession.requestAnimationFrame(onFrame);
+
+    } catch (err) {
+      setStatus(`Error: ${err.message}`, 'error');
+      console.error(err);
+    }
+  }
+
+  // ── Per-frame callback ────────────────────────────────────────────────────
+  function onFrame(time, frame) {
+    animFrameId = xrSession.requestAnimationFrame(onFrame);
+
+    const pose = frame.getViewerPose(xrRefSpace);
+    if (!pose) return;   // tracking lost — skip frame, don't log
+
+    // Timestamp in seconds relative to session start
+    if (t0 === null) t0 = time;
+    const t = (time - t0) / 1000;
+
+    const { x, y, z } = pose.transform.position;
+    samples.push({ t, x, y, z });
+
+    // Update readout every 5 frames to avoid DOM thrash
+    if (samples.length % 5 === 0) {
+      updateReadout(x, y, z, samples.length);
+    }
+  }
+
+  // ── Stop session ──────────────────────────────────────────────────────────
+  async function stopAR() {
+    if (xrSession) {
+      await xrSession.end();   // triggers onSessionEnd
+    }
+  }
+
+  function onSessionEnd() {
+    xrSession   = null;
+    xrRefSpace  = null;
+    animFrameId = null;
+
+    btnStart.style.display  = 'block';
+    btnStop.style.display   = 'none';
+
+    if (samples.length > 0) {
+      btnExport.style.display = 'block';
+      setStatus(`Done. ${samples.length} samples (${samples.at(-1).t.toFixed(2)}s). Tap Export to save CSV.`);
+    } else {
+      setStatus('Session ended with no samples — tracking may have failed.');
+    }
+  }
+
+  // ── CSV export ────────────────────────────────────────────────────────────
+  function exportCSV() {
+    // Header matches Phyphox-style layout for easy drop-in with the Python script
+    let csv = '"Time (s)","X (m)","Y (m)","Z (m)"\n';
+    for (const s of samples) {
+      csv += `${s.t.toFixed(6)},${s.x.toFixed(6)},${s.y.toFixed(6)},${s.z.toFixed(6)}\n`;
+    }
+
+    const blob = new Blob([csv], { type: 'text/csv' });
+    const url  = URL.createObjectURL(blob);
+    const a    = document.createElement('a');
+    a.href     = url;
+    a.download = `arkit_path_${new Date().toISOString().slice(0,19).replace(/[:T]/g,'-')}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+</script>
+</body>
+</html>
